@@ -1,4 +1,4 @@
-"""Procurando o Tesouro: uma pequena aventura 3D feita com PyOpenGL e GLUT."""
+"""Procurando o Tesouro: jogo 3D feito com PyOpenGL, GLUT e OpenCV."""
 
 import math
 import os
@@ -6,21 +6,26 @@ import random
 import sys
 
 import cv2
-import numpy as np
 from OpenGL.GL import *
 from OpenGL.GLU import *
 from OpenGL.GLUT import *
 
 
-PASTA = os.path.dirname(os.path.abspath(__file__))
-CAMINHO_TEXTURA = os.path.join(PASTA, "texturas", "rocha.png")
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
+# --- constantes do tabuleiro ---
 LINHAS = 6
 COLUNAS = 6
-TOTAL_JOGADAS = 36
+TOTAL_JOGADAS = 36       # 36 / N_jogadores turnos por jogador
 ESPACO_CASAS = 1.48
 TAMANHO_CASA = 1.38
 ALTURA_CASA = 0.24
+
+# 36 casas: 85% diamantes = 30, 5% detector = 2, 10% armadilhas = 4 (2+2)
+N_DIAMANTES  = 30
+N_DETECTOR   = 2
+N_DESABAMENTO = 2
+N_ARANHAS    = 2
 
 CORES_JOGADORES = [
     (0.18, 0.82, 0.96),
@@ -28,243 +33,315 @@ CORES_JOGADORES = [
     (0.52, 0.91, 0.38),
     (0.83, 0.52, 1.00),
 ]
+CANTOS_CASA = [(-0.42, -0.42), (0.42, 0.42), (-0.42, 0.42), (0.42, -0.42)]
 
+# --- estado da janela ---
 LARGURA = 1100
-ALTURA = 760
-ESTADO = "menu"
+ALTURA  = 760
+
+# --- estado do jogo ---
+ESTADO        = "menu"       # "menu" | "nomes" | "posicao" | "jogo" | "fim"
 NUM_JOGADORES = 2
 DISTANCIA_CAMERA = 16.5
-AZIMUTE_CAMERA = 35.0
+AZIMUTE_CAMERA   = 35.0
 
-textura_rocha = 0
-mina = []
-posicoes = []
-pontuacoes = []
-invisivel_ate = []
-tunel_pendente = []
-jogadas = 0
+textura_rocha     = 0
+quadric           = None
+estrelas_fracas   = []
+estrelas_brilhantes = []
+
+# --- dados da partida ---
+nomes         = ["J1", "J2", "J3", "J4"]   # editados no estado "nomes"
+campo_ativo   = 0           # qual campo de texto esta sendo editado
+mina          = []
+posicoes      = []
+pontuacoes    = []
+armadilha_pendente = []     # None ou ("desabamento"|"aranhas")
+jogadas       = 0
 ultima_mensagem = "Escolha o numero de jogadores e comece a partida."
 
-ENTRADAS = [(0, 0), (5, 5), (0, 5), (5, 0)]
+# escolha de posicao inicial
+cursor_pos    = (0, 0)      # cursor de selecao no tabuleiro (linha, coluna)
+posicao_escolhida = False   # o jogador atual confirmou a posicao?
 
+
+# ---------------------------------------------------------------------------
+# LOGICA DA MINA
+# ---------------------------------------------------------------------------
 
 def criar_mina():
-    """Monta uma mina com 36 itens; todos ficam escondidos ate serem encontrados."""
-    itens = [{"tipo": "diamante", "quilates": random.randint(1, 10)} for _ in range(30)]
-    itens.extend({"tipo": "pista"} for _ in range(2))
-    itens.extend({"tipo": "tunel"} for _ in range(2))
-    itens.extend({"tipo": "esconderijo"} for _ in range(2))
+    """Monta a mina 6x6 com itens aleatorios."""
+    itens = [{"tipo": "diamante", "quilates": random.randint(1, 10)}
+             for _ in range(N_DIAMANTES)]
+    itens += [{"tipo": "detector"}  for _ in range(N_DETECTOR)]
+    itens += [{"tipo": "desabamento"} for _ in range(N_DESABAMENTO)]
+    itens += [{"tipo": "aranhas"}   for _ in range(N_ARANHAS)]
     random.shuffle(itens)
 
     casas = []
-    indice = 0
+    idx = 0
     for _ in range(LINHAS):
         linha = []
         for _ in range(COLUNAS):
-            item = itens[indice]
-            item["revelado"] = False
+            item = dict(itens[idx])
+            item["revelado"]  = False
             item["visitantes"] = []
             linha.append(item)
-            indice += 1
+            idx += 1
         casas.append(linha)
     return casas
 
 
 def preparar_partida():
-    global mina, posicoes, pontuacoes, invisivel_ate, tunel_pendente, jogadas, ultima_mensagem
-    mina = criar_mina()
-    posicoes = [None] * NUM_JOGADORES
-    pontuacoes = [0] * NUM_JOGADORES
-    invisivel_ate = [0] * NUM_JOGADORES
-    tunel_pendente = [False] * NUM_JOGADORES
-    jogadas = 0
-    ultima_mensagem = "J1 comeca. Pressione ENTER para entrar na mina."
+    global mina, posicoes, pontuacoes, armadilha_pendente, jogadas, ultima_mensagem
+    global cursor_pos, posicao_escolhida
+    mina              = criar_mina()
+    posicoes          = [None] * NUM_JOGADORES
+    pontuacoes        = [0]   * NUM_JOGADORES
+    armadilha_pendente = [None] * NUM_JOGADORES
+    jogadas           = 0
+    cursor_pos        = (0, 0)
+    posicao_escolhida = False
+    ultima_mensagem   = f"{nomes[0]}: use WASD para mover o cursor e ENTER para entrar."
 
 
-def iniciar_partida():
-    global ESTADO
-    preparar_partida()
-    ESTADO = "jogo"
-    glutPostRedisplay()
-
-
-def centro_da_casa(linha, coluna):
-    x = (coluna - (COLUNAS - 1) / 2.0) * ESPACO_CASAS
-    z = (linha - (LINHAS - 1) / 2.0) * ESPACO_CASAS
-    return x, z
+def nome_jogador(idx):
+    return nomes[idx] if idx < NUM_JOGADORES else f"J{idx+1}"
 
 
 def revelar_casa(linha, coluna, jogador):
-    """Revela a casa e aplica sua pontuacao uma unica vez."""
+    """Revela a casa e aplica seu efeito apenas na primeira visita."""
     global ultima_mensagem
     casa = mina[linha][coluna]
     if jogador not in casa["visitantes"]:
         casa["visitantes"].append(jogador)
 
     if casa["revelado"]:
-        ultima_mensagem = f"J{jogador + 1}: este quadro ja foi explorado."
+        ultima_mensagem = f"{nome_jogador(jogador)}: quadro ja explorado."
         return
 
     casa["revelado"] = True
     tipo = casa["tipo"]
+    nome = nome_jogador(jogador)
+
     if tipo == "diamante":
-        valor = casa["quilates"]
-        pontuacoes[jogador] += valor
-        ultima_mensagem = f"J{jogador + 1} encontrou um diamante de {valor} quilates!"
-    elif tipo == "pista":
+        v = casa["quilates"]
+        pontuacoes[jogador] += v
+        ultima_mensagem = f"{nome} encontrou um diamante de {v} quilates!"
+
+    elif tipo == "detector":
         pontuacoes[jogador] += 3
-        ultima_mensagem = f"PISTA: J{jogador + 1} ganhou 3 quilates."
-    elif tipo == "tunel":
-        tunel_pendente[jogador] = True
-        ultima_mensagem = f"TUNEL: J{jogador + 1} perdera ate 10 quilates ao sair."
-    else:
-        invisivel_ate[jogador] = jogadas + NUM_JOGADORES
         for outro in range(NUM_JOGADORES):
             if outro != jogador:
-                pontuacoes[outro] = max(0, pontuacoes[outro] - 5)
-        ultima_mensagem = f"ESCONDERIJO: J{jogador + 1} ficou invisivel; rivais perderam 5."
+                pontuacoes[outro] = max(0, pontuacoes[outro] - 3)
+        ultima_mensagem = f"DETECTOR: {nome} +3 quilates; rivais -3."
+
+    elif tipo == "desabamento":
+        armadilha_pendente[jogador] = "desabamento"
+        ultima_mensagem = f"DESABAMENTO: {nome} perde 7 quilates ao sair!"
+
+    else:  # aranhas
+        armadilha_pendente[jogador] = "aranhas"
+        ultima_mensagem = f"NINHO DE ARANHAS: {nome} perde 5 quilates ao sair!"
 
 
-def fazer_jogada(direcao=None):
-    """Move o jogador atual uma casa ou o coloca na entrada na primeira jogada."""
+def jogador_atual():
+    return jogadas % NUM_JOGADORES
+
+
+def _aplicar_armadilha_pendente(jogador):
+    global ultima_mensagem
+    arm = armadilha_pendente[jogador]
+    if arm == "desabamento":
+        pontuacoes[jogador] = max(0, pontuacoes[jogador] - 7)
+        armadilha_pendente[jogador] = None
+        ultima_mensagem = f"{nome_jogador(jogador)} saiu do desabamento (-7). " + ultima_mensagem
+    elif arm == "aranhas":
+        pontuacoes[jogador] = max(0, pontuacoes[jogador] - 5)
+        armadilha_pendente[jogador] = None
+        ultima_mensagem = f"{nome_jogador(jogador)} escapou das aranhas (-5). " + ultima_mensagem
+
+
+def fazer_jogada(direcao):
+    """Move o jogador atual numa direcao (linha, coluna)."""
     global jogadas, ESTADO, ultima_mensagem
     if ESTADO != "jogo" or jogadas >= TOTAL_JOGADAS:
         return
 
-    jogador = jogadas % NUM_JOGADORES
-    posicao = posicoes[jogador]
-    saiu_do_tunel = False
+    jog = jogador_atual()
+    pos = posicoes[jog]
+    if pos is None:
+        return   # nao deveria chegar aqui depois da escolha de posicao
 
-    if posicao is None:
-        if direcao is not None:
-            return
-        destino = ENTRADAS[jogador]
-    else:
-        if direcao is None:
-            return
-        destino = (posicao[0] + direcao[0], posicao[1] + direcao[1])
-        if not (0 <= destino[0] < LINHAS and 0 <= destino[1] < COLUNAS):
-            return
-        if tunel_pendente[jogador]:
-            pontuacoes[jogador] = max(0, pontuacoes[jogador] - 10)
-            tunel_pendente[jogador] = False
-            saiu_do_tunel = True
+    destino = (pos[0] + direcao[0], pos[1] + direcao[1])
+    if not (0 <= destino[0] < LINHAS and 0 <= destino[1] < COLUNAS):
+        return
 
-    posicoes[jogador] = destino
-    revelar_casa(destino[0], destino[1], jogador)
-    if saiu_do_tunel:
-        ultima_mensagem = f"J{jogador + 1} saiu do tunel (-10). {ultima_mensagem}"
+    # aplica armadilha pendente ao sair da casa
+    if armadilha_pendente[jog]:
+        _aplicar_armadilha_pendente(jog)
+
+    posicoes[jog] = destino
+    revelar_casa(destino[0], destino[1], jog)
     jogadas += 1
 
     if jogadas == TOTAL_JOGADAS:
         ESTADO = "fim"
-        ultima_mensagem = "As 36 jogadas terminaram. Confira o ranking final!"
+        ultima_mensagem = "Fim das jogadas! Confira o ranking."
+    glutPostRedisplay()
+
+
+def confirmar_posicao_inicial():
+    """Confirma a posicao escolhida pelo jogador atual antes do inicio."""
+    global ESTADO, jogadas, ultima_mensagem, cursor_pos, posicao_escolhida
+
+    jog = jogador_atual()
+    linha, coluna = cursor_pos
+
+    # Verifica se a casa ja foi escolhida por outro jogador
+    for outro in range(NUM_JOGADORES):
+        if outro != jog and posicoes[outro] == (linha, coluna):
+            ultima_mensagem = "Essa casa ja esta ocupada. Escolha outra."
+            glutPostRedisplay()
+            return
+
+    posicoes[jog] = (linha, coluna)
+    revelar_casa(linha, coluna, jog)
+    jogadas += 1
+
+    # Verifica se todos os jogadores ja escolheram
+    if all(p is not None for p in posicoes[:NUM_JOGADORES]):
+        ESTADO = "jogo"
+        ultima_mensagem = f"{nome_jogador(jogador_atual())}: use WASD para mover."
+    else:
+        # Proximo jogador escolhe
+        prox = jogador_atual()
+        cursor_pos = (0, 0)
+        ultima_mensagem = f"{nome_jogador(prox)}: escolha sua casa inicial (WASD + ENTER)."
 
     glutPostRedisplay()
 
 
-def carregar_textura():
-    """Carrega a imagem e cria uma textura OpenGL, como no exemplo da Aula 20."""
-    global textura_rocha
-    imagem = cv2.imread(CAMINHO_TEXTURA, cv2.IMREAD_COLOR)
-    if imagem is None:
-        dados = np.fromfile(CAMINHO_TEXTURA, dtype=np.uint8)
-        imagem = cv2.imdecode(dados, cv2.IMREAD_COLOR)
-    if imagem is None:
-        raise FileNotFoundError(f"Textura nao encontrada: {CAMINHO_TEXTURA}")
+# ---------------------------------------------------------------------------
+# TEXTURA E CENARIO
+# ---------------------------------------------------------------------------
 
+def carregar_textura():
+    """Carrega a textura de rocha com OpenCV e envia para o OpenGL (Aula 20)."""
+    global textura_rocha
+    imagem = cv2.imread("texturas/rocha.png")
     imagem = cv2.cvtColor(imagem, cv2.COLOR_BGR2RGB)
     imagem = cv2.flip(imagem, 0)
-    altura, largura, _ = imagem.shape
-
+    h, w, _ = imagem.shape
     textura_rocha = glGenTextures(1)
     glBindTexture(GL_TEXTURE_2D, textura_rocha)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT)
-    glTexImage2D(
-        GL_TEXTURE_2D, 0, GL_RGB, largura, altura, 0,
-        GL_RGB, GL_UNSIGNED_BYTE, imagem.tobytes()
-    )
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, imagem.tobytes())
 
 
-def desenhar_chao():
-    glEnable(GL_TEXTURE_2D)
-    glBindTexture(GL_TEXTURE_2D, textura_rocha)
-    glColor3f(0.68, 0.72, 0.78)
-    glNormal3f(0.0, 1.0, 0.0)
-    glBegin(GL_QUADS)
-    glTexCoord2f(0.0, 0.0)
-    glVertex3f(-22.0, -0.18, -22.0)
-    glTexCoord2f(0.0, 12.0)
-    glVertex3f(-22.0, -0.18, 22.0)
-    glTexCoord2f(12.0, 12.0)
-    glVertex3f(22.0, -0.18, 22.0)
-    glTexCoord2f(12.0, 0.0)
-    glVertex3f(22.0, -0.18, -22.0)
-    glEnd()
+def gerar_estrelas():
+    rng = random.Random(7)
+    for i in range(900):
+        raio  = rng.uniform(32.0, 72.0)
+        theta = rng.uniform(0.0, 2.0 * math.pi)
+        ze    = rng.uniform(-1.0, 1.0)
+        xy    = math.sqrt(max(0.0, 1.0 - ze * ze))
+        p = (raio * xy * math.cos(theta), raio * ze, raio * xy * math.sin(theta))
+        (estrelas_brilhantes if i % 5 == 0 else estrelas_fracas).append(p)
+
+
+def desenhar_estrelas():
+    glDisable(GL_LIGHTING)
     glDisable(GL_TEXTURE_2D)
+    glPointSize(1.5)
+    glColor3f(0.75, 0.80, 0.92)
+    glBegin(GL_POINTS)
+    for x, y, z in estrelas_fracas:
+        glVertex3f(x, y, z)
+    glEnd()
+    glPointSize(2.6)
+    glBegin(GL_POINTS)
+    for i, (x, y, z) in enumerate(estrelas_brilhantes):
+        if i % 3 == 0:   glColor3f(0.72, 0.86, 1.0)
+        elif i % 3 == 1: glColor3f(1.0, 0.94, 0.76)
+        else:             glColor3f(1.0, 1.0, 1.0)
+        glVertex3f(x, y, z)
+    glEnd()
+    glEnable(GL_LIGHTING)
 
 
-def desenhar_bloco(x, y, z, sx, sy, sz, cor):
+def desenhar_espaco():
+    desenhar_estrelas()
+
+    # Sol
     glPushMatrix()
-    glTranslatef(x, y, z)
-    glScalef(sx, sy, sz)
-    glColor3f(*cor)
-    glutSolidCube(1.0)
-    glPopMatrix()
-
-
-def desenhar_tocha(x, z, cor_luz):
-    desenhar_bloco(x, 0.65, z, 0.20, 1.30, 0.20, (0.24, 0.19, 0.17))
-    glPushMatrix()
-    glTranslatef(x, 1.42, z)
-    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (*cor_luz, 1.0))
-    glColor3f(*cor_luz)
-    glutSolidSphere(0.25, 16, 12)
+    glTranslatef(-11.0, -3.2, -13.0)
+    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (0.68, 0.35, 0.05, 1.0))
+    glColor3f(1.0, 0.72, 0.22)
+    glutSolidSphere(1.45, 24, 18)
     glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (0.0, 0.0, 0.0, 1.0))
     glPopMatrix()
 
-
-def desenhar_cristal(x, z, cor, escala=1.0):
+    # Planeta com aneis
     glPushMatrix()
-    glTranslatef(x, 0.0, z)
-    glScalef(escala, escala, escala)
-    glColor3f(*cor)
-    glutSolidCone(0.38, 1.10, 8, 2)
+    glTranslatef(5.0, -4.0, -14.5)
+    glColor3f(0.86, 0.70, 0.45)
+    glutSolidSphere(1.15, 24, 18)
+    glRotatef(68.0, 1.0, 0.25, 0.0)
+    glScalef(1.0, 1.0, 0.14)
+    glColor3f(0.74, 0.64, 0.48)
+    glutSolidTorus(0.18, 1.85, 10, 32)
     glPopMatrix()
 
+    # Planetoide rochoso texturizado
+    glPushMatrix()
+    glTranslatef(-10.5, -4.5, 4.5)
+    glRotatef(90.0, 0.0, 1.0, 0.0)
+    glRotatef(15.0, 1.0, 0.0, 0.0)
+    glEnable(GL_TEXTURE_2D)
+    glBindTexture(GL_TEXTURE_2D, textura_rocha)
+    glColor3f(0.78, 0.80, 0.86)
+    gluSphere(quadric, 1.20, 24, 18)
+    glDisable(GL_TEXTURE_2D)
+    glPopMatrix()
 
-def desenhar_caverna():
-    desenhar_chao()
+    # Planeta azul com lua
+    glPushMatrix()
+    glTranslatef(6.0, -4.5, 14.0)
+    glColor3f(0.28, 0.56, 0.90)
+    glutSolidSphere(1.05, 24, 18)
+    glTranslatef(1.85, 0.35, 0.40)
+    glColor3f(0.78, 0.80, 0.84)
+    glutSolidSphere(0.28, 16, 12)
+    glPopMatrix()
 
-    cor_parede = (0.22, 0.24, 0.31)
-    desenhar_bloco(-9.8, 2.6, 0.0, 0.65, 5.2, 21.0, cor_parede)
-    desenhar_bloco(9.8, 2.6, 0.0, 0.65, 5.2, 21.0, cor_parede)
-    desenhar_bloco(0.0, 2.6, -9.8, 21.0, 5.2, 0.65, (0.19, 0.21, 0.28))
-    desenhar_bloco(0.0, 2.6, 9.8, 21.0, 5.2, 0.65, (0.19, 0.21, 0.28))
-
-    desenhar_tocha(-7.2, -1.0, (1.0, 0.40, 0.10))
-    desenhar_tocha(7.2, 1.0, (0.30, 0.62, 1.0))
-    desenhar_cristal(-7.2, -5.9, (0.12, 0.72, 0.90), 1.1)
-    desenhar_cristal(7.0, -5.8, (0.72, 0.28, 0.92), 0.9)
-    desenhar_cristal(-7.0, 5.9, (0.92, 0.48, 0.17), 0.85)
-    desenhar_cristal(7.1, 5.8, (0.22, 0.78, 0.55), 1.0)
-
-    # Pontas de rocha no teto ajudam a dar profundidade sem fechar a vista da camera.
-    for x, z in [(-7.6, -4.8), (-6.2, 6.1), (7.1, -5.8), (7.8, 4.5)]:
+    # Asteroides
+    glColor3f(0.42, 0.44, 0.50)
+    for x, y, z, e in [(-6.8,-0.6,2.2,0.34),(6.8,-0.5,-2.0,0.30),(-2.5,-0.8,-8.2,0.36),(5.5,-0.7,4.5,0.28)]:
         glPushMatrix()
-        glTranslatef(x, 5.15, z)
-        glRotatef(180.0, 1.0, 0.0, 0.0)
-        glColor3f(0.19, 0.21, 0.27)
-        glutSolidCone(0.46, 1.1, 9, 2)
+        glTranslatef(x, y, z)
+        glRotatef(x * 25.0, 0.3, 1.0, 0.2)
+        glScalef(e, e * 0.8, e * 1.1)
+        glutSolidIcosahedron()
         glPopMatrix()
+
+
+# ---------------------------------------------------------------------------
+# TABULEIRO E ITENS
+# ---------------------------------------------------------------------------
+
+def centro_da_casa(linha, coluna):
+    x = (coluna - (COLUNAS - 1) / 2.0) * ESPACO_CASAS
+    z = (linha  - (LINHAS  - 1) / 2.0) * ESPACO_CASAS
+    return x, z
 
 
 def desenhar_tabuleiro():
     glDisable(GL_TEXTURE_2D)
-    glColor3f(0.12, 0.13, 0.17)
+    glColor3f(0.11, 0.12, 0.17)
     glPushMatrix()
     glTranslatef(0.0, -0.02, 0.0)
     glScalef(9.35, 0.34, 9.35)
@@ -274,33 +351,51 @@ def desenhar_tabuleiro():
     for linha in range(LINHAS):
         for coluna in range(COLUNAS):
             x, z = centro_da_casa(linha, coluna)
+            par  = (linha + coluna) % 2 == 0
+
             glPushMatrix()
             glTranslatef(x, 0.10, z)
             glScalef(TAMANHO_CASA, ALTURA_CASA, TAMANHO_CASA)
-            if (linha + coluna) % 2 == 0:
-                glColor3f(0.31, 0.34, 0.40)
-            else:
-                glColor3f(0.26, 0.29, 0.36)
+            glColor3f(0.32 if par else 0.24, 0.36 if par else 0.27, 0.44 if par else 0.35)
             glutSolidCube(1.0)
             glPopMatrix()
 
             glEnable(GL_TEXTURE_2D)
             glBindTexture(GL_TEXTURE_2D, textura_rocha)
-            glColor3f(0.72, 0.76, 0.82)
+            glColor3f(0.76 if par else 0.58, 0.80 if par else 0.62, 0.88 if par else 0.70)
             y = 0.10 + ALTURA_CASA * 0.5 + 0.006
-            meia = TAMANHO_CASA * 0.48
+            m = TAMANHO_CASA * 0.48
             glNormal3f(0.0, 1.0, 0.0)
             glBegin(GL_QUADS)
-            glTexCoord2f(0.0, 0.0)
-            glVertex3f(x - meia, y, z - meia)
-            glTexCoord2f(0.0, 1.0)
-            glVertex3f(x - meia, y, z + meia)
-            glTexCoord2f(1.0, 1.0)
-            glVertex3f(x + meia, y, z + meia)
-            glTexCoord2f(1.0, 0.0)
-            glVertex3f(x + meia, y, z - meia)
+            glTexCoord2f(0.0, 0.0); glVertex3f(x-m, y, z-m)
+            glTexCoord2f(0.0, 1.0); glVertex3f(x-m, y, z+m)
+            glTexCoord2f(1.0, 1.0); glVertex3f(x+m, y, z+m)
+            glTexCoord2f(1.0, 0.0); glVertex3f(x+m, y, z-m)
             glEnd()
             glDisable(GL_TEXTURE_2D)
+
+
+def desenhar_cursor_selecao():
+    """Destaca a casa que o jogador esta selecionando (estado posicao)."""
+    linha, coluna = cursor_pos
+    x, z = centro_da_casa(linha, coluna)
+    y    = 0.10 + ALTURA_CASA * 0.5 + 0.012
+    m    = TAMANHO_CASA * 0.49
+
+    glDisable(GL_LIGHTING)
+    glDisable(GL_TEXTURE_2D)
+    glLineWidth(2.5)
+
+    jog = jogador_atual()
+    glColor3f(*CORES_JOGADORES[jog])
+    glBegin(GL_LINE_LOOP)
+    glVertex3f(x-m, y, z-m)
+    glVertex3f(x+m, y, z-m)
+    glVertex3f(x+m, y, z+m)
+    glVertex3f(x-m, y, z+m)
+    glEnd()
+    glLineWidth(1.0)
+    glEnable(GL_LIGHTING)
 
 
 def texto_no_mundo(x, y, z, texto, cor=(1.0, 1.0, 1.0)):
@@ -308,103 +403,95 @@ def texto_no_mundo(x, y, z, texto, cor=(1.0, 1.0, 1.0)):
     glDisable(GL_TEXTURE_2D)
     glColor3f(*cor)
     glRasterPos3f(x, y, z)
-    for caractere in texto.encode("ascii", "replace"):
-        glutBitmapCharacter(GLUT_BITMAP_HELVETICA_12, caractere)
+    for c in texto:
+        glutBitmapCharacter(GLUT_BITMAP_HELVETICA_12, ord(c))
     glEnable(GL_LIGHTING)
 
 
 def desenhar_item(casa, x, z):
+    """Desenha o item centralizado na casa com ~1/4 do tamanho do quadro."""
     tipo = casa["tipo"]
-    x_item = x + 0.24
-    z_item = z - 0.18
     glPushMatrix()
-    glTranslatef(x_item, 0.42, z_item)
 
     if tipo == "diamante":
+        glTranslatef(x, 0.48, z)
         glRotatef(25.0, 0.0, 1.0, 0.0)
-        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (0.04, 0.24, 0.30, 1.0))
-        glColor3f(0.14, 0.83, 1.0)
+        glScalef(0.18, 0.24, 0.18)
+        glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (0.04, 0.22, 0.28, 1.0))
+        glColor3f(0.18, 0.86, 1.0)
         glutSolidOctahedron()
         glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, (0.0, 0.0, 0.0, 1.0))
         rotulo = f"+{casa['quilates']}"
-        cor_rotulo = (0.48, 0.92, 1.0)
-    elif tipo == "pista":
-        glColor3f(1.0, 0.76, 0.20)
+        cor_r  = (0.48, 0.92, 1.0)
+
+    elif tipo == "detector":
+        glTranslatef(x, 0.42, z)
+        glScalef(0.22, 0.22, 0.22)
+        glColor3f(1.0, 0.78, 0.20)
         glutSolidTetrahedron()
-        rotulo = "+3"
-        cor_rotulo = (1.0, 0.84, 0.32)
-    elif tipo == "tunel":
-        glColor3f(0.90, 0.28, 0.13)
-        glRotatef(90.0, 1.0, 0.0, 0.0)
-        glutSolidTorus(0.08, 0.28, 12, 20)
-        rotulo = "-10"
-        cor_rotulo = (1.0, 0.56, 0.30)
-    else:
+        rotulo = "+3/-3"
+        cor_r  = (1.0, 0.84, 0.32)
+
+    elif tipo == "desabamento":
+        glTranslatef(x, 0.30, z)
+        glScalef(0.19, 0.12, 0.19)
+        glColor3f(0.72, 0.56, 0.38)
+        glutSolidCube(1.0)
+        rotulo = "-7"
+        cor_r  = (1.0, 0.60, 0.20)
+
+    else:  # aranhas
+        glTranslatef(x, 0.43, z)
         glRotatef(18.0, 0.0, 1.0, 0.0)
-        glColor3f(0.72, 0.34, 0.96)
+        glScalef(0.11, 0.11, 0.11)
+        glColor3f(0.72, 0.18, 0.18)
         glutSolidDodecahedron()
         rotulo = "-5"
-        cor_rotulo = (0.88, 0.64, 1.0)
+        cor_r  = (1.0, 0.36, 0.36)
 
     glPopMatrix()
-    texto_no_mundo(x_item - 0.18, 0.91, z_item + 0.13, rotulo, cor_rotulo)
+    texto_no_mundo(x - 0.11, 0.78, z, rotulo, cor_r)
 
 
 def desenhar_marcadores(casa, x, z):
     visitantes = casa["visitantes"]
     if not visitantes:
         return
-    inicio = (len(visitantes) - 1) * 0.13
-    for indice, jogador in enumerate(visitantes):
+    centro = (len(visitantes) - 1) / 2.0
+    for i, jog in enumerate(visitantes):
         glPushMatrix()
-        glTranslatef(x - 0.42 + indice * 0.13 - inicio, 0.28, z + 0.43)
-        glColor3f(*CORES_JOGADORES[jogador])
-        glutSolidSphere(0.075, 10, 8)
+        glTranslatef(x + (i - centro) * 0.14, 0.27, z + 0.58)
+        glColor3f(*CORES_JOGADORES[jog])
+        glutSolidSphere(0.06, 10, 8)
         glPopMatrix()
 
 
-def desenhar_jogador(jogador, posicao):
-    if posicao is None or jogadas < invisivel_ate[jogador]:
+def desenhar_jogador(jog, pos):
+    if pos is None:
         return
-
-    linha, coluna = posicao
+    linha, coluna = pos
     x, z = centro_da_casa(linha, coluna)
-    x -= 0.27
-    z += 0.20
-    cor = CORES_JOGADORES[jogador]
+    dx, dz = CANTOS_CASA[jog]
+    x += dx; z += dz
+    cor = CORES_JOGADORES[jog]
 
     glPushMatrix()
     glTranslatef(x, 0.20, z)
-
-    glPushMatrix()
-    glTranslatef(0.0, 0.32, 0.0)
-    glScalef(0.38, 0.48, 0.30)
-    glColor3f(*cor)
-    glutSolidSphere(0.55, 16, 12)
-    glPopMatrix()
-
-    glPushMatrix()
-    glTranslatef(0.0, 0.72, 0.0)
-    glColor3f(0.91, 0.73, 0.55)
-    glutSolidSphere(0.17, 14, 12)
-    glTranslatef(0.0, 0.14, 0.0)
-    glColor3f(0.35, 0.24, 0.16)
-    glutSolidCone(0.22, 0.16, 12, 2)
-    glPopMatrix()
-
-    glPushMatrix()
-    glTranslatef(0.0, 0.30, -0.20)
-    glScalef(0.28, 0.30, 0.15)
-    glColor3f(0.34, 0.23, 0.13)
-    glutSolidCube(1.0)
-    glPopMatrix()
-
+    glPushMatrix(); glTranslatef(0.0, 0.28, 0.0); glScalef(0.32, 0.42, 0.26)
+    glColor3f(*cor); glutSolidSphere(0.55, 16, 12); glPopMatrix()
+    glPushMatrix(); glTranslatef(0.0, 0.63, 0.0)
+    glColor3f(0.92, 0.94, 0.98); glutSolidSphere(0.15, 14, 12); glPopMatrix()
+    glPushMatrix(); glTranslatef(0.0, 0.28, -0.17); glScalef(0.24, 0.26, 0.14)
+    glColor3f(0.38, 0.42, 0.48); glutSolidCube(1.0); glPopMatrix()
     glPopMatrix()
 
 
-def desenhar_mina():
-    desenhar_caverna()
+def desenhar_cena():
+    desenhar_espaco()
     desenhar_tabuleiro()
+
+    if ESTADO == "posicao":
+        desenhar_cursor_selecao()
 
     if mina:
         for linha in range(LINHAS):
@@ -415,103 +502,137 @@ def desenhar_mina():
                     desenhar_item(casa, x, z)
                     desenhar_marcadores(casa, x, z)
 
-    for jogador, posicao in enumerate(posicoes):
-        desenhar_jogador(jogador, posicao)
+    for jog, pos in enumerate(posicoes):
+        desenhar_jogador(jog, pos)
 
 
-def desenhar_retangulo(x, y, largura, altura, cor):
-    y_base = ALTURA - y - altura
+# ---------------------------------------------------------------------------
+# INTERFACE 2D
+# ---------------------------------------------------------------------------
+
+def iniciar_2d():
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity()
+    gluOrtho2D(0, LARGURA, 0, ALTURA)
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity()
+    glDisable(GL_DEPTH_TEST); glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D)
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+
+def finalizar_2d():
+    glDisable(GL_BLEND); glEnable(GL_DEPTH_TEST); glEnable(GL_LIGHTING)
+    glMatrixMode(GL_MODELVIEW); glPopMatrix()
+    glMatrixMode(GL_PROJECTION); glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+
+
+def ret(x, y, larg, alt, cor):
+    yb = ALTURA - y - alt
     glColor4f(*cor)
     glBegin(GL_QUADS)
-    glVertex2f(x, y_base)
-    glVertex2f(x + largura, y_base)
-    glVertex2f(x + largura, y_base + altura)
-    glVertex2f(x, y_base + altura)
+    glVertex2f(x, yb); glVertex2f(x+larg, yb)
+    glVertex2f(x+larg, yb+alt); glVertex2f(x, yb+alt)
     glEnd()
 
 
-def desenhar_texto(x, y, texto, fonte=GLUT_BITMAP_9_BY_15, cor=(0.92, 0.94, 1.0)):
+def txt(x, y, texto, fonte=GLUT_BITMAP_9_BY_15, cor=(0.92, 0.94, 1.0)):
     glColor3f(*cor)
     glRasterPos2f(x, ALTURA - y)
-    for caractere in texto.encode("ascii", "replace"):
-        glutBitmapCharacter(fonte, caractere)
+    for c in texto:
+        glutBitmapCharacter(fonte, ord(c))
 
 
-def iniciar_interface_2d():
-    glMatrixMode(GL_PROJECTION)
-    glPushMatrix()
-    glLoadIdentity()
-    gluOrtho2D(0, LARGURA, 0, ALTURA)
-    glMatrixMode(GL_MODELVIEW)
-    glPushMatrix()
-    glLoadIdentity()
-    glDisable(GL_DEPTH_TEST)
-    glDisable(GL_LIGHTING)
-    glDisable(GL_TEXTURE_2D)
-    glEnable(GL_BLEND)
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+def borda(x, y, larg, alt, cor):
+    yb = ALTURA - y - alt
+    glColor3f(*cor)
+    glLineWidth(2.0)
+    glBegin(GL_LINE_LOOP)
+    glVertex2f(x, yb); glVertex2f(x+larg, yb)
+    glVertex2f(x+larg, yb+alt); glVertex2f(x, yb+alt)
+    glEnd()
 
 
-def finalizar_interface_2d():
-    glDisable(GL_BLEND)
-    glEnable(GL_DEPTH_TEST)
-    glEnable(GL_LIGHTING)
-    glMatrixMode(GL_MODELVIEW)
-    glPopMatrix()
-    glMatrixMode(GL_PROJECTION)
-    glPopMatrix()
-    glMatrixMode(GL_MODELVIEW)
+# ---------------------------------------------------------------------------
+# TELAS
+# ---------------------------------------------------------------------------
 
-
-def geometria_menu():
-    largura_painel = min(680, LARGURA - 40)
-    altura_painel = min(470, ALTURA - 40)
-    x = (LARGURA - largura_painel) // 2
-    y = (ALTURA - altura_painel) // 2
-    botoes = []
-    largura_botao = min(130, (largura_painel - 100) // 3)
-    espacamento = 16
-    inicio = (LARGURA - (3 * largura_botao + 2 * espacamento)) // 2
-    for indice in range(3):
-        botoes.append((inicio + indice * (largura_botao + espacamento), y + 170, largura_botao, 48))
-    iniciar = (x + 150, y + altura_painel - 185, largura_painel - 300, 56)
-    return x, y, largura_painel, altura_painel, botoes, iniciar
+def _geometria_menu():
+    pw, ph = 640, 460
+    px = (LARGURA - pw) // 2
+    py = (ALTURA  - ph) // 2
+    lb, eb = 130, 16
+    bx0 = (LARGURA - (3*lb + 2*eb)) // 2
+    botoes = [(bx0 + i*(lb+eb), py+165, lb, 48) for i in range(3)]
+    iniciar = (px+150, py+ph-180, pw-300, 54)
+    return px, py, pw, ph, botoes, iniciar
 
 
 def desenhar_menu():
-    iniciar_interface_2d()
-    x, y, largura, altura, botoes, botao_iniciar = geometria_menu()
-    desenhar_retangulo(x, y, largura, altura, (0.025, 0.035, 0.075, 0.94))
+    iniciar_2d()
+    px, py, pw, ph, botoes, btn_ini = _geometria_menu()
+    ret(px, py, pw, ph, (0.025, 0.035, 0.075, 0.94))
+    borda(px, py, pw, ph, (0.24, 0.80, 0.96))
 
-    glColor3f(0.24, 0.80, 0.96)
-    glLineWidth(2.0)
-    glBegin(GL_LINE_LOOP)
-    glVertex2f(x, ALTURA - y - altura)
-    glVertex2f(x + largura, ALTURA - y - altura)
-    glVertex2f(x + largura, ALTURA - y)
-    glVertex2f(x, ALTURA - y)
-    glEnd()
+    txt(px+70, py+54, "PROCURANDO O TESOURO", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
+    txt(px+70, py+88, "Uma mina espacial, 36 quadros e tesouros em cada partida.")
+    txt(px+70, py+132, "ESCOLHA OS JOGADORES", GLUT_BITMAP_HELVETICA_18, (1.0, 0.81, 0.36))
 
-    desenhar_texto(x + 78, y + 58, "PROCURANDO O TESOURO", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
-    desenhar_texto(x + 80, y + 94, "Uma mina, 36 quadros e um tesouro diferente em cada partida.")
-    desenhar_texto(x + 80, y + 139, "ESCOLHA OS JOGADORES", GLUT_BITMAP_HELVETICA_18, (1.0, 0.81, 0.36))
+    for i, (bx, by, bw, bh) in enumerate(botoes):
+        sel = NUM_JOGADORES == i+2
+        ret(bx, by, bw, bh, (0.08,0.43,0.58,0.96) if sel else (0.12,0.15,0.23,0.96))
+        txt(bx+15, by+30, f"{i+2} JOGADORES", cor=(1.0,1.0,1.0) if sel else (0.74,0.78,0.88))
 
-    for indice, geometria in enumerate(botoes):
-        bx, by, bw, bh = geometria
-        selecionado = NUM_JOGADORES == indice + 2
-        cor = (0.08, 0.43, 0.58, 0.96) if selecionado else (0.12, 0.15, 0.23, 0.96)
-        desenhar_retangulo(bx, by, bw, bh, cor)
-        desenhar_texto(bx + bw // 2 - 50, by + 30, f"{indice + 2} JOGADORES", GLUT_BITMAP_9_BY_15,
-                       (1.0, 1.0, 1.0) if selecionado else (0.74, 0.78, 0.88))
+    bx, by, bw, bh = btn_ini
+    ret(bx, by, bw, bh, (0.10, 0.58, 0.49, 0.98))
+    txt(bx+92, by+33, "INICIAR PARTIDA", GLUT_BITMAP_HELVETICA_18)
 
-    bx, by, bw, bh = botao_iniciar
-    desenhar_retangulo(bx, by, bw, bh, (0.10, 0.58, 0.49, 0.98))
-    desenhar_texto(bx + bw // 2 - 49, by + 35, "INICIAR PARTIDA", GLUT_BITMAP_HELVETICA_18)
-    desenhar_texto(x + 80, y + altura - 105, "No primeiro turno, ENTER coloca cada jogador em sua entrada.")
-    desenhar_texto(x + 80, y + altura - 78, "Depois, use WASD ou as setas para andar uma casa por turno.")
-    desenhar_texto(x + 80, y + altura - 48, "J/L gira a camera; I/K aproxima ou afasta. ENTER tambem inicia.",
-                   GLUT_BITMAP_9_BY_15, (0.67, 0.83, 0.92))
-    finalizar_interface_2d()
+    txt(px+70, py+ph-104, "Setas esq/dir: girar camera   I/K: zoom   ESC: sair",
+        cor=(0.67, 0.83, 0.92))
+    txt(px+70, py+ph-78,  "No jogo: WASD move o jogador. Setas giram a camera.")
+    finalizar_2d()
+
+
+def desenhar_tela_nomes():
+    """Tela para digitar o nome de cada jogador."""
+    iniciar_2d()
+    pw, ph = 560, 80 + NUM_JOGADORES * 68 + 80
+    px = (LARGURA - pw) // 2
+    py = (ALTURA  - ph) // 2
+    ret(px, py, pw, ph, (0.025, 0.035, 0.075, 0.95))
+    borda(px, py, pw, ph, (0.24, 0.80, 0.96))
+
+    txt(px+40, py+48, "NOMES DOS JOGADORES", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
+
+    for i in range(NUM_JOGADORES):
+        fy = py + 90 + i * 68
+        txt(px+40, fy, f"Jogador {i+1}:", cor=CORES_JOGADORES[i])
+        # campo de texto
+        cx, cw, ch = px+40, pw-80, 36
+        ativo = campo_ativo == i
+        ret(cx, fy+14, cw, ch, (0.08,0.42,0.58,0.96) if ativo else (0.10,0.13,0.22,0.96))
+        borda(cx, fy+14, cw, ch,
+              CORES_JOGADORES[i] if ativo else (0.28, 0.32, 0.42))
+        cursor = "_" if ativo else ""
+        txt(cx+10, fy+38, nomes[i] + cursor)
+
+    fy_btn = py + ph - 60
+    bw = 180
+    bx_btn = (LARGURA - bw) // 2
+    ret(bx_btn, fy_btn, bw, 44, (0.10, 0.58, 0.49, 0.98))
+    txt(bx_btn+28, fy_btn+28, "CONTINUAR  (Enter)", GLUT_BITMAP_HELVETICA_18)
+    finalizar_2d()
+
+
+def desenhar_tela_posicao():
+    """Instrucao durante a escolha de casa inicial."""
+    iniciar_2d()
+    jog  = jogador_atual()
+    nome = nome_jogador(jog)
+    msg  = f"{nome}: use WASD para mover o cursor e ENTER para confirmar."
+    fw   = len(msg) * 9 + 32
+    fx   = (LARGURA - fw) // 2
+    ret(fx, ALTURA - 52, fw, 36, (0.025, 0.035, 0.075, 0.90))
+    txt(fx+16, ALTURA - 26, msg, cor=CORES_JOGADORES[jog])
+    finalizar_2d()
 
 
 def ranking():
@@ -519,215 +640,263 @@ def ranking():
 
 
 def desenhar_placar():
-    iniciar_interface_2d()
-    altura_painel = 65 + NUM_JOGADORES * 28
-    desenhar_retangulo(18, 18, 250, altura_painel, (0.025, 0.035, 0.075, 0.86))
-    desenhar_texto(32, 42, "RANKING DA MINA", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
-    desenhar_texto(32, 65, f"Jogada {min(jogadas + 1, TOTAL_JOGADAS)} de {TOTAL_JOGADAS}",
-                   GLUT_BITMAP_9_BY_15, (0.74, 0.79, 0.90))
+    iniciar_2d()
+    ph = 65 + NUM_JOGADORES * 28
+    ret(18, 18, 268, ph, (0.025, 0.035, 0.075, 0.86))
+    txt(32, 42, "RANKING DA MINA", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
+    txt(32, 65, f"Jogada {min(jogadas+1, TOTAL_JOGADAS)} de {TOTAL_JOGADAS}",
+        cor=(0.74, 0.79, 0.90))
 
     y = 92
-    for colocacao, jogador in enumerate(ranking(), 1):
-        glColor3f(*CORES_JOGADORES[jogador])
+    for pos, jog in enumerate(ranking(), 1):
+        glColor3f(*CORES_JOGADORES[jog])
         glBegin(GL_QUADS)
-        glVertex2f(32, ALTURA - y - 10)
-        glVertex2f(43, ALTURA - y - 10)
-        glVertex2f(43, ALTURA - y + 1)
-        glVertex2f(32, ALTURA - y + 1)
+        glVertex2f(32, ALTURA-y-10); glVertex2f(43, ALTURA-y-10)
+        glVertex2f(43, ALTURA-y+1);  glVertex2f(32, ALTURA-y+1)
         glEnd()
-        ativo = "  <" if ESTADO == "jogo" and (jogadas % NUM_JOGADORES) == jogador else ""
-        desenhar_texto(52, y, f"{colocacao}. J{jogador + 1}   {pontuacoes[jogador]} quilates{ativo}")
+        ativo = "  <" if ESTADO == "jogo" and jogador_atual() == jog else ""
+        txt(52, y, f"{pos}. {nome_jogador(jog)}  {pontuacoes[jog]} qu.{ativo}")
         y += 26
 
-    largura_painel = 238
-    x = LARGURA - largura_painel - 18
-    desenhar_retangulo(x, 18, largura_painel, 151, (0.025, 0.035, 0.075, 0.86))
-    desenhar_texto(x + 14, 42, "CONTROLES", GLUT_BITMAP_HELVETICA_18, (1.0, 0.81, 0.36))
-    desenhar_texto(x + 14, 68, "WASD / setas: mover")
-    desenhar_texto(x + 14, 92, "J / L: girar a camera")
-    desenhar_texto(x + 14, 116, "I / K: zoom")
-    desenhar_texto(x + 14, 142, "M: menu    ESC: sair")
+    # painel de controles
+    rx = LARGURA - 258
+    ret(rx, 18, 240, 165, (0.025, 0.035, 0.075, 0.86))
+    txt(rx+14, 42, "CONTROLES", GLUT_BITMAP_HELVETICA_18, (1.0, 0.81, 0.36))
+    txt(rx+14,  68, "WASD: mover jogador")
+    txt(rx+14,  92, "Setas esq/dir: girar")
+    txt(rx+14, 116, "I / K: zoom")
+    txt(rx+14, 140, "M: menu    ESC: sair")
 
-    faixa_largura = min(700, LARGURA - 36)
-    faixa_x = (LARGURA - faixa_largura) // 2
-    desenhar_retangulo(faixa_x, ALTURA - 62, faixa_largura, 44, (0.025, 0.035, 0.075, 0.90))
-    desenhar_texto(faixa_x + 16, ALTURA - 34, ultima_mensagem, GLUT_BITMAP_9_BY_15, (0.90, 0.93, 1.0))
-    finalizar_interface_2d()
+    fw = 740
+    fx = (LARGURA - fw) // 2
+    ret(fx, ALTURA-62, fw, 44, (0.025, 0.035, 0.075, 0.90))
+    txt(fx+16, ALTURA-34, ultima_mensagem, cor=(0.90, 0.93, 1.0))
+    finalizar_2d()
 
 
 def desenhar_resultado():
-    iniciar_interface_2d()
-    largura = min(590, LARGURA - 40)
-    altura = min(460, ALTURA - 40)
-    x = (LARGURA - largura) // 2
-    y = (ALTURA - altura) // 2
-    desenhar_retangulo(x, y, largura, altura, (0.025, 0.035, 0.075, 0.95))
-    desenhar_texto(x + 54, y + 54, "FIM DA EXPLORACAO", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
+    iniciar_2d()
+    pw, ph = 590, 80 + NUM_JOGADORES * 36 + 180
+    px = (LARGURA - pw) // 2
+    py = (ALTURA  - ph) // 2
+    ret(px, py, pw, ph, (0.025, 0.035, 0.075, 0.95))
+
+    txt(px+54, py+54, "FIM DA EXPLORACAO", GLUT_BITMAP_HELVETICA_18, (0.50, 0.91, 1.0))
 
     melhor = max(pontuacoes)
-    vencedores = [j + 1 for j, pontos in enumerate(pontuacoes) if pontos == melhor]
-    if len(vencedores) == 1:
-        resumo = f"J{vencedores[0]} venceu com {melhor} quilates!"
+    venc   = [j for j, p in enumerate(pontuacoes) if p == melhor]
+    if len(venc) == 1:
+        resumo = f"{nome_jogador(venc[0])} venceu com {melhor} quilates!"
     else:
-        empate = " e ".join(f"J{j}" for j in vencedores)
-        resumo = f"Empate entre {empate}, com {melhor} quilates."
-    desenhar_texto(x + 54, y + 91, resumo, GLUT_BITMAP_HELVETICA_18, (1.0, 0.82, 0.37))
-    desenhar_texto(x + 54, y + 134, "RANKING FINAL", GLUT_BITMAP_HELVETICA_18)
+        empate = " e ".join(nome_jogador(j) for j in venc)
+        resumo = f"Empate: {empate} com {melhor} quilates."
+    txt(px+54, py+91, resumo, GLUT_BITMAP_HELVETICA_18, (1.0, 0.82, 0.37))
+    txt(px+54, py+130, "RANKING FINAL", GLUT_BITMAP_HELVETICA_18)
 
-    linha_y = y + 170
-    for colocacao, jogador in enumerate(ranking(), 1):
-        desenhar_texto(x + 66, linha_y, f"{colocacao}. J{jogador + 1} - {pontuacoes[jogador]} quilates",
-                       GLUT_BITMAP_HELVETICA_18, CORES_JOGADORES[jogador])
-        linha_y += 36
+    ly = py + 165
+    for pos, jog in enumerate(ranking(), 1):
+        txt(px+66, ly, f"{pos}. {nome_jogador(jog)} - {pontuacoes[jog]} quilates",
+            GLUT_BITMAP_HELVETICA_18, CORES_JOGADORES[jog])
+        ly += 36
 
-    desenhar_texto(x + 54, y + altura - 104, "R: jogar novamente    M: voltar ao menu",
-                   GLUT_BITMAP_HELVETICA_18, (0.78, 0.86, 0.95))
-    desenhar_texto(x + 54, y + altura - 70, "ESC: sair")
-    finalizar_interface_2d()
+    txt(px+54, py+ph-90, "R: jogar novamente    M: menu",
+        GLUT_BITMAP_HELVETICA_18, (0.78, 0.86, 0.95))
+    txt(px+54, py+ph-56, "ESC: sair")
+    finalizar_2d()
 
+
+# ---------------------------------------------------------------------------
+# LOOP PRINCIPAL
+# ---------------------------------------------------------------------------
 
 def exibir():
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-    glMatrixMode(GL_MODELVIEW)
-    glLoadIdentity()
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity()
 
-    elevacao = math.radians(48.0)
-    azimute = math.radians(AZIMUTE_CAMERA)
-    x_camera = DISTANCIA_CAMERA * math.cos(elevacao) * math.sin(azimute)
-    y_camera = DISTANCIA_CAMERA * math.sin(elevacao)
-    z_camera = DISTANCIA_CAMERA * math.cos(elevacao) * math.cos(azimute)
-    gluLookAt(x_camera, y_camera, z_camera, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    el  = math.radians(48.0)
+    az  = math.radians(AZIMUTE_CAMERA)
+    xc  = DISTANCIA_CAMERA * math.cos(el) * math.sin(az)
+    yc  = DISTANCIA_CAMERA * math.sin(el)
+    zc  = DISTANCIA_CAMERA * math.cos(el) * math.cos(az)
+    gluLookAt(xc, yc, zc, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
 
-    glLightfv(GL_LIGHT0, GL_POSITION, (0.0, 10.0, 6.0, 1.0))
-    glLightfv(GL_LIGHT1, GL_POSITION, (-7.2, 2.2, -1.0, 1.0))
-    glLightfv(GL_LIGHT2, GL_POSITION, (7.2, 2.2, 1.0, 1.0))
+    glLightfv(GL_LIGHT0, GL_POSITION, (-0.65, 0.75, -0.55, 0.0))
+    glLightfv(GL_LIGHT1, GL_POSITION, ( 0.60, 0.70,  0.80, 0.0))
 
-    desenhar_mina()
+    desenhar_cena()
 
-    if ESTADO == "menu":
-        desenhar_menu()
-    elif ESTADO == "jogo":
-        desenhar_placar()
-    else:
-        desenhar_resultado()
+    if   ESTADO == "menu":    desenhar_menu()
+    elif ESTADO == "nomes":   desenhar_tela_nomes()
+    elif ESTADO == "posicao": desenhar_tela_posicao()
+    elif ESTADO == "jogo":    desenhar_placar()
+    else:                     desenhar_resultado()
 
     glutSwapBuffers()
 
 
-def redimensionar(largura, altura):
+def redimensionar(larg, alt):
     global LARGURA, ALTURA
-    LARGURA = max(largura, 1)
-    ALTURA = max(altura, 1)
+    if alt == 0: alt = 1
+    LARGURA, ALTURA = larg, alt
     glViewport(0, 0, LARGURA, ALTURA)
-    glMatrixMode(GL_PROJECTION)
-    glLoadIdentity()
-    gluPerspective(46.0, LARGURA / float(ALTURA), 0.1, 70.0)
+    glMatrixMode(GL_PROJECTION); glLoadIdentity()
+    gluPerspective(46.0, LARGURA / float(ALTURA), 0.1, 160.0)
     glMatrixMode(GL_MODELVIEW)
 
 
-def teclado(tecla, x, y):
-    global NUM_JOGADORES, ESTADO, AZIMUTE_CAMERA, DISTANCIA_CAMERA
-    if tecla in (b"\x1b", b"q", b"Q"):
+def teclado(tecla, mx, my):
+    global NUM_JOGADORES, ESTADO, DISTANCIA_CAMERA, campo_ativo
+    global nomes, cursor_pos
+
+    tecla_low = tecla.lower()
+
+    # ESC e Q fecham sempre
+    if tecla_low in (b"\x1b", b"q"):
         glutLeaveMainLoop()
         return
 
+    # --- MENU ---
     if ESTADO == "menu":
-        if tecla in (b"2", b"3", b"4"):
-            NUM_JOGADORES = int(tecla.decode("ascii"))
-        elif tecla in (b"\r", b"\n", b" "):
-            iniciar_partida()
+        if tecla_low in (b"2", b"3", b"4"):
+            NUM_JOGADORES = int(tecla_low.decode())
+        elif tecla_low == b"\r":
+            # avanca para digitar nomes
+            ESTADO = "nomes"
+            campo_ativo = 0
         glutPostRedisplay()
         return
 
+    # --- NOMES ---
+    if ESTADO == "nomes":
+        if tecla == b"\r":
+            # avanca campo ou inicia jogo
+            if campo_ativo < NUM_JOGADORES - 1:
+                campo_ativo += 1
+            else:
+                # garante nomes nao vazios
+                for i in range(NUM_JOGADORES):
+                    if not nomes[i].strip():
+                        nomes[i] = f"J{i+1}"
+                ESTADO = "posicao"
+                preparar_partida()
+        elif tecla == b"\x08":           # backspace
+            if nomes[campo_ativo]:
+                nomes[campo_ativo] = nomes[campo_ativo][:-1]
+        elif tecla == b"\t":             # Tab muda campo
+            campo_ativo = (campo_ativo + 1) % NUM_JOGADORES
+        else:
+            c = tecla.decode("latin-1", errors="replace")
+            if c.isprintable() and len(nomes[campo_ativo]) < 12:
+                nomes[campo_ativo] += c
+        glutPostRedisplay()
+        return
+
+    # --- ESCOLHA DE POSICAO ---
+    if ESTADO == "posicao":
+        linha, coluna = cursor_pos
+        if tecla_low == b"w":
+            cursor_pos = (max(0, linha-1), coluna)
+        elif tecla_low == b"s":
+            cursor_pos = (min(LINHAS-1, linha+1), coluna)
+        elif tecla_low == b"a":
+            cursor_pos = (linha, max(0, coluna-1))
+        elif tecla_low == b"d":
+            cursor_pos = (linha, min(COLUNAS-1, coluna+1))
+        elif tecla_low == b"\r":
+            confirmar_posicao_inicial()
+        glutPostRedisplay()
+        return
+
+    # --- FIM ---
     if ESTADO == "fim":
-        if tecla in (b"r", b"R"):
-            iniciar_partida()
-        elif tecla in (b"m", b"M"):
+        if tecla_low == b"r":
+            # reseta nomes para a proxima partida ser configurada do menu
             ESTADO = "menu"
+            nomes[:] = ["J1", "J2", "J3", "J4"]
+        elif tecla_low == b"m":
+            ESTADO = "menu"
+            nomes[:] = ["J1", "J2", "J3", "J4"]
         glutPostRedisplay()
         return
 
-    if tecla in (b"m", b"M"):
-        ESTADO = "menu"
-    elif tecla in (b"j", b"J"):
-        AZIMUTE_CAMERA -= 6.0
-    elif tecla in (b"l", b"L"):
-        AZIMUTE_CAMERA += 6.0
-    elif tecla in (b"i", b"I"):
+    # --- JOGO ---
+    if tecla_low == b"m":
+        ESTADO = "menu"; nomes[:] = ["J1","J2","J3","J4"]
+    elif tecla_low == b"i":
         DISTANCIA_CAMERA = max(11.5, DISTANCIA_CAMERA - 1.0)
-    elif tecla in (b"k", b"K"):
+    elif tecla_low == b"k":
         DISTANCIA_CAMERA = min(25.0, DISTANCIA_CAMERA + 1.0)
-    elif tecla in (b"\r", b"\n", b" "):
-        fazer_jogada()
-    elif tecla in (b"w", b"W"):
+    elif tecla_low == b"w":
         fazer_jogada((-1, 0))
-    elif tecla in (b"s", b"S"):
-        fazer_jogada((1, 0))
-    elif tecla in (b"a", b"A"):
+    elif tecla_low == b"s":
+        fazer_jogada(( 1, 0))
+    elif tecla_low == b"a":
         fazer_jogada((0, -1))
-    elif tecla in (b"d", b"D"):
-        fazer_jogada((0, 1))
+    elif tecla_low == b"d":
+        fazer_jogada((0,  1))
     glutPostRedisplay()
 
 
-def teclado_especial(tecla, x, y):
-    if ESTADO != "jogo":
-        return
-    if tecla == GLUT_KEY_UP:
-        fazer_jogada((-1, 0))
-    elif tecla == GLUT_KEY_DOWN:
-        fazer_jogada((1, 0))
-    elif tecla == GLUT_KEY_LEFT:
-        fazer_jogada((0, -1))
+def teclado_especial(tecla, mx, my):
+    global AZIMUTE_CAMERA, cursor_pos, ESTADO
+
+    # Setas esq/dir: girar camera (em qualquer estado 3D)
+    if tecla == GLUT_KEY_LEFT:
+        AZIMUTE_CAMERA -= 6.0
     elif tecla == GLUT_KEY_RIGHT:
-        fazer_jogada((0, 1))
+        AZIMUTE_CAMERA += 6.0
+    elif tecla == GLUT_KEY_UP:
+        pass   # reservado
+    elif tecla == GLUT_KEY_DOWN:
+        pass   # reservado
+    glutPostRedisplay()
 
 
-def mouse(botao, estado, x, y):
-    global NUM_JOGADORES
-    if ESTADO != "menu" or botao != GLUT_LEFT_BUTTON or estado != GLUT_DOWN:
+def mouse(botao, estado, mx, my):
+    global NUM_JOGADORES, ESTADO
+    if botao != GLUT_LEFT_BUTTON or estado != GLUT_DOWN:
         return
 
-    _, _, _, _, botoes, botao_iniciar = geometria_menu()
-    for indice, (bx, by, bw, bh) in enumerate(botoes):
-        if bx <= x <= bx + bw and by <= y <= by + bh:
-            NUM_JOGADORES = indice + 2
+    if ESTADO == "menu":
+        px, py, pw, ph, botoes, btn_ini = _geometria_menu()
+        for i, (bx, by, bw, bh) in enumerate(botoes):
+            if bx <= mx <= bx+bw and by <= my <= by+bh:
+                NUM_JOGADORES = i + 2
+                glutPostRedisplay()
+                return
+        bx, by, bw, bh = btn_ini
+        if bx <= mx <= bx+bw and by <= my <= by+bh:
+            global campo_ativo
+            ESTADO = "nomes"
+            campo_ativo = 0
             glutPostRedisplay()
-            return
-
-    bx, by, bw, bh = botao_iniciar
-    if bx <= x <= bx + bw and by <= y <= by + bh:
-        iniciar_partida()
 
 
 def inicializar():
-    global ESTADO
-    glClearColor(0.012, 0.018, 0.045, 1.0)
-    glEnable(GL_DEPTH_TEST)
-    glEnable(GL_LIGHTING)
-    glEnable(GL_LIGHT0)
-    glEnable(GL_LIGHT1)
-    glEnable(GL_LIGHT2)
-    glEnable(GL_NORMALIZE)
-    glEnable(GL_COLOR_MATERIAL)
+    global ESTADO, quadric
+    glClearColor(0.008, 0.012, 0.032, 1.0)
+    glEnable(GL_DEPTH_TEST); glEnable(GL_LIGHTING)
+    glEnable(GL_LIGHT0);     glEnable(GL_LIGHT1)
+    glEnable(GL_NORMALIZE);  glEnable(GL_COLOR_MATERIAL)
     glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
     glShadeModel(GL_SMOOTH)
 
-    glLightfv(GL_LIGHT0, GL_AMBIENT, (0.20, 0.21, 0.28, 1.0))
-    glLightfv(GL_LIGHT0, GL_DIFFUSE, (0.88, 0.90, 1.0, 1.0))
-    glLightfv(GL_LIGHT0, GL_SPECULAR, (0.70, 0.74, 0.85, 1.0))
-    glLightfv(GL_LIGHT1, GL_AMBIENT, (0.035, 0.018, 0.006, 1.0))
-    glLightfv(GL_LIGHT1, GL_DIFFUSE, (0.92, 0.42, 0.12, 1.0))
-    glLightfv(GL_LIGHT2, GL_AMBIENT, (0.008, 0.018, 0.04, 1.0))
-    glLightfv(GL_LIGHT2, GL_DIFFUSE, (0.18, 0.42, 0.92, 1.0))
-    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, (0.42, 0.42, 0.48, 1.0))
-    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 28.0)
+    glLightfv(GL_LIGHT0, GL_AMBIENT,  (0.24, 0.26, 0.34, 1.0))
+    glLightfv(GL_LIGHT0, GL_DIFFUSE,  (1.0,  0.96, 0.88, 1.0))
+    glLightfv(GL_LIGHT0, GL_SPECULAR, (0.90, 0.88, 0.80, 1.0))
+    glLightfv(GL_LIGHT1, GL_AMBIENT,  (0.0,  0.0,  0.0,  1.0))
+    glLightfv(GL_LIGHT1, GL_DIFFUSE,  (0.26, 0.34, 0.52, 1.0))
+    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, (0.35, 0.35, 0.42, 1.0))
+    glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 28.0)
 
-    glEnable(GL_TEXTURE_2D)
+    quadric = gluNewQuadric()
+    gluQuadricDrawStyle(quadric, GLU_FILL)
+    gluQuadricNormals(quadric, GLU_SMOOTH)
+    gluQuadricTexture(quadric, GL_TRUE)
+
     glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
     carregar_textura()
-    preparar_partida()
-    # A partida so comeca quando o jogador escolhe "Iniciar" no menu.
+    gerar_estrelas()
     ESTADO = "menu"
 
 
