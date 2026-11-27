@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.env
+
+# Pacote de entrega e enunciado locais
+TP2_procurando_o_tesouro.zip
+Trabalho_Pratico_2_CG.pdf
